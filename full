@@ -1,0 +1,329 @@
+import streamlit as st
+import os
+import time
+import openai
+import re
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
+
+# Configure OpenAI API key
+openai.api_key = os.getenv("OPENAI_API_KEY")
+
+# Define available models
+AVAILABLE_MODELS = {
+    "gpt-3.5-turbo": "GPT-3.5 Turbo - Fast and efficient for most tasks",
+    "gpt-4": "GPT-4 - More advanced reasoning and capabilities",
+    "gpt-4-turbo": "GPT-4 Turbo - Enhanced version of GPT-4 with improved performance",
+    "claude-3-opus": "Claude 3 Opus - Anthropic's most capable model",
+    "claude-3-sonnet": "Claude 3 Sonnet - Balanced performance and efficiency",
+    "claude-3-haiku": "Claude 3 Haiku - Fast and cost-effective"
+}
+
+# Define code-specialized models
+CODE_MODELS = {
+    "gpt-4-turbo": "OpenAI GPT-4 Turbo - Best for complex code generation",
+    "claude-3-opus": "Claude 3 Opus - Excellent for detailed code explanations"
+}
+
+# Initialize session state variables
+def init_session_state():
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+    if "selected_model" not in st.session_state:
+        st.session_state.selected_model = "gpt-3.5-turbo"
+    if "conversation_started" not in st.session_state:
+        st.session_state.conversation_started = False
+    if "code_mode" not in st.session_state:
+        st.session_state.code_mode = False
+    if "code_model" not in st.session_state:
+        st.session_state.code_model = next(iter(CODE_MODELS))
+
+# Function to call the model API
+def call_model_api(messages, model, code_mode=False):
+    try:
+        if "claude" in model:
+            # Use Anthropic API for Claude models
+            from anthropic import Anthropic
+            anthropic = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
+            
+            # Convert messages to Claude format
+            prompt = ""
+            for msg in messages:
+                role = "Human" if msg["role"] == "user" else "Assistant"
+                prompt += f"\n\n{role}: {msg['content']}"
+            
+            if not prompt.startswith("\n\nHuman: "):
+                prompt = "\n\nHuman: " + prompt
+            
+            # Add code generation instruction if in code mode
+            if code_mode:
+                prompt += "\n\nHuman: Please generate code based on my request. Provide well-commented, production-ready code with explanations."
+            
+            response = anthropic.completions.create(
+                model=model,
+                prompt=prompt + "\n\nAssistant:",
+                max_tokens_to_sample=2048,
+            )
+            return response.completion
+        else:
+            # Use OpenAI API for GPT models
+            if code_mode:
+                # Add system message for code generation
+                code_messages = messages.copy()
+                code_messages.insert(0, {
+                    "role": "system",
+                    "content": "You are an expert programmer. Generate well-commented, production-ready code based on the user's request. Include explanations about your implementation choices and how the code works. If appropriate, suggest optimizations or alternative approaches."
+                })
+                messages_to_send = code_messages
+            else:
+                messages_to_send = messages
+                
+            response = openai.ChatCompletion.create(
+                model=model,
+                messages=messages_to_send,
+                temperature=0.7,
+            )
+            return response.choices[0].message["content"]
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+# Function to handle model selection
+def select_model():
+    st.sidebar.title("Model Selection")
+    model = st.sidebar.selectbox(
+        "Choose a language model:",
+        options=list(AVAILABLE_MODELS.keys()),
+        format_func=lambda x: f"{x} - {AVAILABLE_MODELS[x].split(' - ')[0]}",
+        index=list(AVAILABLE_MODELS.keys()).index(st.session_state.selected_model)
+    )
+    
+    # Display model description
+    st.sidebar.markdown(f"**Description:** {AVAILABLE_MODELS[model].split(' - ')[1]}")
+    
+    # Button to change the model
+    if model != st.session_state.selected_model:
+        if st.sidebar.button("Switch Model"):
+            st.session_state.selected_model = model
+            if st.session_state.conversation_started:
+                # Add a system message to inform about the model switch
+                st.session_state.messages.append({
+                    "role": "system",
+                    "content": f"Model switched to {model}"
+                })
+            return True
+    return False
+
+# Function to set up code assistant
+def setup_code_assistant():
+    st.sidebar.markdown("---")
+    st.sidebar.title("Code Assistant")
+    
+    # Toggle for code mode
+    code_mode = st.sidebar.checkbox("Enable Code Assistant", value=st.session_state.code_mode)
+    
+    if code_mode:
+        # Select model for code generation
+        code_model = st.sidebar.selectbox(
+            "Choose code generation model:",
+            options=list(CODE_MODELS.keys()),
+            format_func=lambda x: f"{x} - {CODE_MODELS[x].split(' - ')[0]}",
+            index=list(CODE_MODELS.keys()).index(st.session_state.code_model)
+        )
+        
+        st.sidebar.markdown(f"**Description:** {CODE_MODELS[code_model].split(' - ')[1]}")
+        
+        if code_mode != st.session_state.code_mode or code_model != st.session_state.code_model:
+            st.session_state.code_mode = code_mode
+            st.session_state.code_model = code_model
+            return True
+    else:
+        if code_mode != st.session_state.code_mode:
+            st.session_state.code_mode = code_mode
+            return True
+    
+    return False
+
+# Function to format and highlight code in responses
+def format_response(response):
+    # Find code blocks with language specification
+    code_block_pattern = r"```([a-zA-Z0-9_\-+]*)\n([\s\S]*?)\n```"
+    
+    # Find code blocks without language specification
+    generic_block_pattern = r"```\n([\s\S]*?)\n```"
+    
+    # Process code blocks with language specification
+    formatted_response = response
+    for match in re.finditer(code_block_pattern, response):
+        lang, code = match.groups()
+        if not lang:
+            lang = "text"  # Default to text if no language is specified
+        
+        # Replace the code block with a Streamlit code block
+        original_block = match.group(0)
+        code_html = f'<div style="background-color: #f6f8fa; border-radius: 5px; padding: 10px; margin: 10px 0; overflow: auto;"><pre><code class="language-{lang}">{code}</code></pre></div>'
+        formatted_response = formatted_response.replace(original_block, code_html)
+    
+    # Process generic code blocks
+    for match in re.finditer(generic_block_pattern, formatted_response):
+        code = match.group(1)
+        original_block = match.group(0)
+        code_html = f'<div style="background-color: #f6f8fa; border-radius: 5px; padding: 10px; margin: 10px 0; overflow: auto;"><pre><code>{code}</code></pre></div>'
+        formatted_response = formatted_response.replace(original_block, code_html)
+    
+    return formatted_response
+
+# Function to display chat history
+def display_chat():
+    for message in st.session_state.messages:
+        if message["role"] == "system":
+            # Display system messages differently
+            st.markdown(f"<div style='background-color: #f0f0f0; padding: 10px; border-radius: 5px; margin-bottom: 10px;'><i>{message['content']}</i></div>", unsafe_allow_html=True)
+        else:
+            role = "user" if message["role"] == "user" else "assistant"
+            with st.chat_message(role):
+                if role == "assistant" and "```" in message["content"]:
+                    # Format code blocks in assistant responses
+                    st.markdown(format_response(message["content"]), unsafe_allow_html=True)
+                else:
+                    st.markdown(message["content"])
+
+# Function to detect if a user prompt is likely requesting code generation
+def is_code_request(prompt):
+    code_keywords = [
+        "write code", "generate code", "create a function", "write a program", 
+        "implement", "code example", "script", "function", "class", 
+        "write an algorithm", "code in", "program in", "implement in",
+        "python", "javascript", "java", "c++", "typescript", "html", "css",
+        "algorithm", "solution"
+    ]
+    
+    prompt_lower = prompt.lower()
+    
+    # Check if any code keyword is present in the prompt
+    for keyword in code_keywords:
+        if keyword in prompt_lower:
+            return True
+            
+    return False
+
+# Main application
+def main():
+    # Set page config
+    st.set_page_config(page_title="Multi-Model Chat Interface with Code Assistant", page_icon="💬", layout="wide")
+    
+    # Initialize session state
+    init_session_state()
+    
+    # Display title
+    st.title("Multi-Model Chat Interface with Code Assistant")
+    
+    # Handle model selection in sidebar
+    model_changed = select_model()
+    
+    # Setup code assistant in sidebar
+    code_settings_changed = setup_code_assistant()
+    
+    # Display additional information in sidebar
+    with st.sidebar:
+        st.markdown("---")
+        st.markdown("### About this app")
+        st.markdown("This interface allows you to chat with different AI language models and request code generation based on natural language prompts.")
+        
+        st.markdown("---")
+        st.markdown("### How to use Code Assistant")
+        st.markdown("""
+        1. Enable Code Assistant in the sidebar
+        2. Type a natural language description of the code you want
+        3. Examples:
+           - "Write a Python function to find prime numbers"
+           - "Create a React component for a todo list"
+           - "Generate a SQL query to find duplicates in a table"
+        """)
+        
+        st.markdown("---")
+        st.markdown("### Current Session")
+        st.markdown(f"**Active Model:** {st.session_state.selected_model}")
+        if st.session_state.code_mode:
+            st.markdown(f"**Code Generation Model:** {st.session_state.code_model}")
+            st.markdown("**Code Assistant:** Enabled")
+        else:
+            st.markdown("**Code Assistant:** Disabled")
+        st.markdown(f"**Messages:** {len(st.session_state.messages)}")
+        
+        # Add a button to clear the conversation
+        if st.button("Clear Conversation"):
+            st.session_state.messages = []
+            st.session_state.conversation_started = False
+            st.rerun()
+    
+    # Display chat interface
+    display_chat()
+    
+    # Input for new message
+    if prompt := st.chat_input("Type your message or describe the code you need..."):
+        # Add user message to chat history
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        st.session_state.conversation_started = True
+        
+        # Display user message
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        
+        # Determine if we should use code mode based on:
+        # 1. Explicit code mode setting
+        # 2. Automatic detection of code request
+        use_code_mode = st.session_state.code_mode or is_code_request(prompt)
+        
+        # Select the appropriate model
+        if use_code_mode:
+            model_to_use = st.session_state.code_model
+            if not st.session_state.code_mode:
+                # If auto-detected but code mode is not enabled, inform the user
+                with st.chat_message("system"):
+                    st.markdown("Your request appears to be asking for code. Switching to code generation mode for this response.")
+                st.session_state.messages.append({
+                    "role": "system",
+                    "content": "Your request appears to be asking for code. Switching to code generation mode for this response."
+                })
+        else:
+            model_to_use = st.session_state.selected_model
+        
+        # Get model response
+        with st.chat_message("assistant"):
+            message_placeholder = st.empty()
+            full_response = ""
+            
+            # Display a loading message
+            message_placeholder.markdown("Thinking...")
+            
+            # Get response from the selected model
+            response = call_model_api(
+                [{"role": m["role"] if m["role"] != "system" else "user", "content": m["content"]} 
+                 for m in st.session_state.messages if m["role"] != "system"],
+                model_to_use,
+                code_mode=use_code_mode
+            )
+            
+            # Check if the response contains code blocks for formatting
+            if "```" in response:
+                # Display formatted response
+                message_placeholder.markdown(format_response(response), unsafe_allow_html=True)
+            else:
+                # Simulate typing effect for non-code responses
+                for chunk in response.split():
+                    full_response += chunk + " "
+                    time.sleep(0.05)
+                    message_placeholder.markdown(full_response + "▌")
+                message_placeholder.markdown(response)
+        
+        # Add assistant response to chat history
+        st.session_state.messages.append({"role": "assistant", "content": response})
+        
+        # If model or code settings were changed, refresh the page to update the chat
+        if model_changed or code_settings_changed:
+            st.rerun()
+
+if __name__ == "__main__":
+    main()
